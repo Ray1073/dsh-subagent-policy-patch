@@ -136,38 +136,107 @@ if (modelsArg) {
 
 const buf = fs.readFileSync(file)
 const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
-let last = -1
-let idx = 0
-while ((idx = buf.indexOf(magic, idx)) !== -1) {
-  last = idx
-  idx += 4
-}
-if (last < 0) {
-  throw new Error('没找到 zstd 帧，这看起来不是 DSH 的 session.v4.jsonl.zstd 文件')
+if (buf.subarray(0, 4).compare(magic) !== 0) {
+  throw new Error('文件不是以 zstd 帧开头，这看起来不是 DSH 的 session.v4.jsonl.zstd 文件')
 }
 
-const text = zlib.zstdDecompressSync(buf.subarray(last)).toString('utf8')
-const lines = text.split('\n').filter(Boolean)
-if (lines.length === 0) {
-  throw new Error('最后一帧是空的，无法确定 seq')
+// ---- 纯 JS 解析 zstd 帧头，只算帧边界，不解压 ----
+// 参考 RFC 8878 帧头格式。DSH 的帧都是常规参数（无字典、单段或带内容长度）。
+function zstdFrameSize(b, off) {
+  if (b.readUInt32LE(off) >>> 0 !== 0xfd2fb528) throw new Error(`偏移 ${off} 不是 zstd 帧头`)
+  let p = off + 4
+  const fhd = b[p++]
+  const single = (fhd >> 5) & 1
+  const fcsFlag = (fhd >> 6) & 3
+  const dictFlag = fhd & 3
+  if (!single) p++ // Window_Descriptor
+  p += [0, 1, 2, 4][dictFlag] // Dictionary_ID
+  p += single && fcsFlag === 0 ? 1 : [0, 2, 4, 8][fcsFlag] // Frame_Content_Size
+  // 逐块走：Block_Header 3 字节小端
+  while (true) {
+    const bh = b[p] | (b[p + 1] << 8) | (b[p + 2] << 16)
+    p += 3
+    const last = bh & 1
+    const type = (bh >> 1) & 3
+    const size = bh >>> 3
+    if (type === 0 || type === 2) p += size // Raw / Compressed：负载=声明尺寸
+    else if (type === 1) p += 1             // RLE：负载恒 1 字节
+    else throw new Error(`偏移 ${p - 3} 保留块类型`)
+    if (last) break
+  }
+  if (fhd & 0x04) p += 4 // Content_Checksum
+  return p - off
 }
-const lastEvent = JSON.parse(lines[lines.length - 1])
-console.log('最后一帧最后事件:', lastEvent.type, 'seq=', lastEvent.seq)
 
-const nextSeq = (lastEvent.seq ?? 0) + 1
-const event = {
-  type: 'subagent/model-selection-policy',
-  seq: nextSeq,
-  time: Date.now(),
-  data: { allowedModels },
+// ---- 逐帧定位并解压（每帧单独解，DSH 逐帧校验）----
+const frames = []
+let offset = 0
+while (offset < buf.length) {
+  const size = zstdFrameSize(buf, offset)
+  const raw = buf.subarray(offset, offset + size)
+  const text = zlib.zstdDecompressSync(raw).toString('utf8')
+  frames.push({ start: offset, size, text })
+  offset += size
 }
-const line = JSON.stringify(event) + '\n'
-const frame = zlib.zstdCompressSync(Buffer.from(line, 'utf8'))
+const allText = frames.map((f) => f.text).join('')
+const lines = allText.split('\n').filter(Boolean)
+if (lines.length === 0) throw new Error('解出来是空的')
+const events = lines.map((l) => JSON.parse(l))
+const lastEvent = events[events.length - 1]
+console.log('帧数:', frames.length, '事件数:', events.length, '最后事件:', lastEvent.type, 'seq=', lastEvent.seq)
 
-console.log('将要追加 seq=' + nextSeq + ':', JSON.stringify(allowedModels))
+const modelListText = allowedModels.map((m) => m.provider + '/' + m.model).join(', ')
+// DSH 只认第一条 model-selection-policy，后面的忽略——必须改写第一条所在的那一帧
+const policyLineIdx = lines.findIndex((l) => l.includes('"subagent/model-selection-policy"'))
+
+let outBuf
+if (policyLineIdx >= 0) {
+  const ev = JSON.parse(lines[policyLineIdx])
+  console.log('已有早期策略事件 seq=' + ev.seq + '，改写它所在的帧（追加无效，DSH 只认第一条）')
+  ev.data.allowedModels = allowedModels
+  lines[policyLineIdx] = JSON.stringify(ev)
+  // 找出该行属于哪一帧（按各帧行数累计）
+  let acc = 0
+  let frameIdx = -1
+  for (let i = 0; i < frames.length; i++) {
+    const n = frames[i].text.split('\n').filter(Boolean).length
+    if (policyLineIdx < acc + n) { frameIdx = i; break }
+    acc += n
+  }
+  if (frameIdx < 0) throw new Error('定位策略事件所在帧失败')
+  // 只重压那一帧（带校验和，与 DSH 写入参数一致），其余帧字节原样保留
+  const fr = frames[frameIdx]
+  const frLines = fr.text.split('\n').filter(Boolean)
+  const localIdx = policyLineIdx - acc
+  frLines[localIdx] = lines[policyLineIdx]
+  const newPlain = Buffer.from(frLines.join('\n') + '\n', 'utf8')
+  const newFrame = zlib.zstdCompressSync(newPlain, {
+    params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 },
+  })
+  console.log(`重压帧 #${frameIdx}（原 ${fr.size}B → 新 ${newFrame.length}B，带校验和），其余 ${frames.length - 1} 帧原样保留`)
+  outBuf = Buffer.concat([
+    buf.subarray(0, fr.start),
+    newFrame,
+    buf.subarray(fr.start + fr.size),
+  ])
+} else {
+  const nextSeq = (lastEvent.seq ?? 0) + 1
+  const event = { type: 'subagent/model-selection-policy', seq: nextSeq, time: Date.now(), data: { allowedModels } }
+  const newFrame = zlib.zstdCompressSync(Buffer.from(JSON.stringify(event) + '\n', 'utf8'), {
+    params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 },
+  })
+  console.log('无早期策略事件，追加新帧 seq=' + nextSeq)
+  outBuf = Buffer.concat([buf, newFrame])
+}
+
+console.log('模型列表:', modelListText)
 if (dryRun) {
-  console.log('[dry-run] 未写入。去掉 --dry-run 才会真正追加。')
+  console.log('')
+  console.log('=== dry-run，未写入 ===')
   process.exit(0)
 }
-fs.appendFileSync(file, frame)
-console.log('已追加。重启 DSH 后生效。')
+fs.writeFileSync(file, outBuf)
+console.log('')
+console.log('=== 已写入 ===')
+console.log(modelListText)
+console.log('重启 DSH 后生效。')

@@ -1,5 +1,6 @@
 @echo off
 setlocal
+chcp 65001 >nul
 rem Patch one DSH session log with a subagent/model-selection-policy event.
 rem Usage: drag a session.v4.jsonl.zstd file onto this bat, or:
 rem   patch-subagent.bat <session.v4.jsonl.zstd> [provider/model,...]

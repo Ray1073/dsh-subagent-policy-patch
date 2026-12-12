@@ -46,3 +46,9 @@ for (let i = 0; i < positions.length; i++) {
 }
 console.log('last event:', last?.type, 'seq=', last?.seq)
 console.log('policy events:', JSON.stringify(found, null, 1))
+if (found.length > 0) {
+  console.log('')
+  console.log('⭐ DSH 只认第一条。生效的模型列表:')
+  for (const m of found[0].data.allowedModels) console.log('  ' + m.provider + '/' + m.model)
+  if (found.length > 1) console.log(`（后面还有 ${found.length - 1} 条同类事件，DSH 会忽略）`)
+}
